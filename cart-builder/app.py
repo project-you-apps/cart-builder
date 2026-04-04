@@ -118,7 +118,58 @@ def set_metadata():
         files_db[file_id]["description"] = data["description"]
     if "tags" in data:
         files_db[file_id]["tags"] = data["tags"]
+
+    # Persist metadata to sidecar JSON (survives restart + reload)
+    _save_metadata_sidecar()
     return jsonify({"ok": True})
+
+
+def _metadata_sidecar_path():
+    """Get the path for the metadata sidecar file based on current cart."""
+    from builder import get_state
+    state = get_state()
+    cart_path = state.get("cart_path")
+    if cart_path:
+        base = os.path.splitext(cart_path)[0]
+        # Handle .cart.npz double extension
+        if base.endswith(".cart"):
+            base = base[:-5]
+        return base + ".meta.json"
+    return os.path.join(str(BUILD_DIR), "_workspace_meta.json")
+
+
+def _save_metadata_sidecar():
+    """Save all file metadata to a sidecar JSON."""
+    meta = {}
+    for fid, info in files_db.items():
+        if info.get("owner") or info.get("description") or info.get("tags"):
+            meta[info["name"]] = {
+                "owner": info.get("owner", ""),
+                "description": info.get("description", ""),
+                "tags": info.get("tags", []),
+            }
+    if meta:
+        path = _metadata_sidecar_path()
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(meta, f, indent=2)
+        except Exception as e:
+            print(f"[Meta] Failed to save sidecar: {e}")
+
+
+def _load_metadata_sidecar(cart_path: str) -> dict:
+    """Load metadata sidecar for a cart. Returns {filename: {owner, description, tags}}."""
+    base = os.path.splitext(cart_path)[0]
+    if base.endswith(".cart"):
+        base = base[:-5]
+    meta_path = base + ".meta.json"
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
 
 
 @app.route("/ingest", methods=["POST"])
@@ -266,7 +317,25 @@ def build():
     if not all_chunks:
         return jsonify({"error": "No files uploaded"}), 400
 
-    build_cart_async(all_chunks, cart_name, str(BUILD_DIR))
+    # Gather per-file metadata to pass to builder
+    file_meta = {}
+    for info in active.values():
+        file_meta[info["name"]] = {
+            "owner": info.get("owner", ""),
+            "description": info.get("description", ""),
+            "tags": info.get("tags", []),
+        }
+
+    # Build in the source directory if editing an existing cart, otherwise built_carts/
+    from builder import get_state
+    state = get_state()
+    existing_path = state.get("cart_path")
+    if existing_path and os.path.exists(existing_path):
+        output_dir = os.path.dirname(existing_path)
+    else:
+        output_dir = str(BUILD_DIR)
+
+    build_cart_async(all_chunks, cart_name, output_dir, file_metadata=file_meta)
     return jsonify({"status": "building", "cart_name": cart_name, "chunks": len(all_chunks)})
 
 
@@ -443,32 +512,56 @@ def search():
     top_k = data.get("top_k", 5)
     state = get_state()
     cart_path = state.get("cart_path")
-    if not cart_path or state["status"] != "done":
-        return jsonify({"error": "No cart built yet"}), 400
-    results = search_cart(cart_path, query, top_k)
-    return jsonify({"results": results})
+    if not cart_path:
+        # Check if we have a loaded cart path even if build status isn't "done"
+        return jsonify({"error": "No cart loaded. Open an existing cart or build a new one first."}), 400
+    try:
+        results = search_cart(cart_path, query, top_k)
+        return jsonify({"results": results})
+    except Exception as e:
+        return jsonify({"error": f"Search failed: {str(e)}"}), 500
 
 
 @app.route("/load_cart", methods=["POST"])
 def load_cart():
-    """Open an existing cart: load its passages into the workspace so user can add/remove."""
+    """Open an existing cart: load its passages into the workspace.
+
+    For large carts (>100 sources), only return summary info — don't create
+    individual file cards. The cart is still searchable.
+    """
     data = request.json or {}
     cart_path = data.get("cart_path", "")
     if not cart_path or not os.path.exists(cart_path):
         return jsonify({"error": "Cart not found"}), 404
 
     import numpy as np
-    cart_data = np.load(cart_path, allow_pickle=True)
+    try:
+        cart_data = np.load(cart_path, allow_pickle=True)
+    except Exception:
+        import pickle
+        with open(cart_path, "rb") as f:
+            pkl = pickle.load(f)
+        # Normalize pkl format
+        class FakeNpz:
+            def __getitem__(self, key):
+                if key == "passages":
+                    return np.array(pkl.get("passages", pkl.get("texts", [])), dtype=object)
+                if key == "embeddings":
+                    return pkl.get("embeddings", np.array([]))
+                return pkl.get(key, np.array([]))
+        cart_data = FakeNpz()
+
     passages = list(cart_data["passages"])
+    total_passages = len(passages)
+
+    MAX_FILE_CARDS = 100  # Don't create cards beyond this
 
     # Group passages by source file
     source_groups: dict[str, list[dict]] = {}
     for i, passage in enumerate(passages):
         text = str(passage)
-        # First line is "filename (part X/Y)" or just "filename"
         first_line = text.split("\n")[0] if "\n" in text else ""
         body = "\n".join(text.split("\n")[1:]) if "\n" in text else text
-        # Extract source name
         source = first_line.split(" (part ")[0].strip() if " (part " in first_line else first_line.strip()
         if not source:
             source = f"passage_{i}"
@@ -479,14 +572,22 @@ def load_cart():
             "cart_index": i,
         })
 
-    # Clear current workspace and populate with cart contents
+    # Load saved metadata sidecar if it exists
+    saved_meta = _load_metadata_sidecar(cart_path)
+
+    # Clear current workspace
     files_db.clear()
     cart_files = []
-    for source, chunks in source_groups.items():
+    truncated = len(source_groups) > MAX_FILE_CARDS
+
+    for idx, (source, chunks) in enumerate(source_groups.items()):
+        if idx >= MAX_FILE_CARDS:
+            break
         file_id = uuid.uuid4().hex[:8]
         preview = chunks[0]["text"][:200] if chunks else ""
-        # Determine file type from extension
         ext = os.path.splitext(source)[1].lstrip(".").lower() if "." in source else "txt"
+        # Restore saved metadata if available
+        file_meta = saved_meta.get(source, {})
         info = {
             "id": file_id,
             "name": source,
@@ -495,10 +596,10 @@ def load_cart():
             "chunks": len(chunks),
             "chars": sum(len(c["text"]) for c in chunks),
             "preview": preview,
-            "owner": "",
-            "description": "",
-            "tags": [],
-            "path": "",  # No file on disk — loaded from cart
+            "owner": file_meta.get("owner", ""),
+            "description": file_meta.get("description", ""),
+            "tags": file_meta.get("tags", []),
+            "path": "",
             "parsed_chunks": chunks,
             "from_cart": True,
         }
@@ -506,17 +607,24 @@ def load_cart():
         cart_files.append({k: v for k, v in info.items() if k not in ("path", "parsed_chunks", "from_cart")})
 
     # Derive cart name from filename
-    cart_name = os.path.basename(cart_path).replace(".cart.npz", "")
+    cart_name = os.path.basename(cart_path).replace(".cart.npz", "").replace(".npz", "").replace(".pkl", "")
 
-    from builder import _update
-    _update({"status": "done", "cart_path": cart_path, "progress": 1.0})
+    # Update build state so search knows about this cart
+    from builder import build_state, _lock
+    with _lock:
+        build_state["status"] = "done"
+        build_state["cart_path"] = cart_path
+        build_state["progress"] = 1.0
 
     return jsonify({
         "ok": True,
         "cart_path": cart_path,
         "cart_name": cart_name,
         "files": cart_files,
-        "total_passages": len(passages),
+        "total_passages": total_passages,
+        "total_sources": len(source_groups),
+        "truncated": truncated,
+        "showing": min(len(source_groups), MAX_FILE_CARDS),
     })
 
 
@@ -547,6 +655,38 @@ def deploy():
         return jsonify({"deployed": False, "error": str(e)}), 502
 
 
+@app.route("/clear_workspace", methods=["POST"])
+def clear_workspace():
+    """Clear all workspace state — files, build state, metadata."""
+    files_db.clear()
+    from builder import build_state, _lock
+    with _lock:
+        build_state["status"] = "idle"
+        build_state["cart_path"] = None
+        build_state["progress"] = 0.0
+        build_state["chunks_done"] = 0
+        build_state["chunks_total"] = 0
+    return jsonify({"ok": True})
+
+
+@app.route("/has_changes", methods=["GET"])
+def has_changes():
+    """Check if there are unsaved changes (files added/removed since last build)."""
+    active = _active_files()
+    state = get_state()
+    has_files = len(active) > 0
+    has_built = state.get("status") == "done" and state.get("cart_path")
+    return jsonify({
+        "has_files": has_files,
+        "has_built": bool(has_built),
+        "file_count": len(active),
+        "message": "Changes won't be saved until you click Build/Update Cart." if has_files else "",
+    })
+
+
 if __name__ == "__main__":
     print("Cart Builder GUI — http://localhost:5000")
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    # IMPORTANT: use_reloader=False — the reloader detects torch/cuda file changes
+    # during model loading and kills the build thread mid-build.
+    # For development, restart manually. In production, use gunicorn.
+    app.run(host="0.0.0.0", port=5000, debug=True, use_reloader=False)

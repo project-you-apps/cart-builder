@@ -42,13 +42,24 @@ def _update(kv: dict):
         build_state.update(kv)
 
 
-def build_cart_async(chunks: list[dict], cart_name: str, output_dir: str):
-    """Run cart build in a background thread."""
-    t = threading.Thread(target=_build_cart, args=(chunks, cart_name, output_dir), daemon=True)
+def build_cart_async(chunks: list[dict], cart_name: str, output_dir: str,
+                     file_metadata: dict = None):
+    """Run cart build in a background thread.
+
+    Args:
+        chunks: list of {"text": str, "source": str, "page": int|None}
+        cart_name: name for the cart file
+        output_dir: where to save the cart
+        file_metadata: {source_name: {"owner": str, "description": str, "tags": list}}
+    """
+    t = threading.Thread(target=_build_cart,
+                         args=(chunks, cart_name, output_dir, file_metadata or {}),
+                         daemon=True)
     t.start()
 
 
-def _build_cart(chunks: list[dict], cart_name: str, output_dir: str):
+def _build_cart(chunks: list[dict], cart_name: str, output_dir: str,
+                file_metadata: dict):
     try:
         n = len(chunks)
         _update({"status": "building", "chunks_total": n, "chunks_done": 0, "progress": 0.0, "error": None})
@@ -57,6 +68,8 @@ def _build_cart(chunks: list[dict], cart_name: str, output_dir: str):
         # Prepare texts and doc_map for cartridge_builder
         texts = []
         doc_map = []
+        chunk_meta = []  # per-chunk metadata from file-level metadata
+
         # Group chunks by source to build proper prev/next links
         source_counts = {}
         for c in chunks:
@@ -76,6 +89,15 @@ def _build_cart(chunks: list[dict], cart_name: str, output_dir: str):
             doc_map.append((src, idx, total))
             source_indices[src] = idx + 1
 
+            # Carry file-level metadata to each chunk
+            fm = file_metadata.get(src, {})
+            chunk_meta.append({
+                "owner": fm.get("owner", ""),
+                "description": fm.get("description", ""),
+                "tags": fm.get("tags", []),
+                "source": src,
+            })
+
         # Embed
         _update({"status": "building", "progress": 0.05})
         embeddings = embed_texts(texts, batch_size=32)
@@ -85,20 +107,86 @@ def _build_cart(chunks: list[dict], cart_name: str, output_dir: str):
         sign_bits = (embeddings > 0).astype(np.uint8)
         packed_signs = np.packbits(sign_bits, axis=1)  # (n, 96)
 
-        # Build hippocampus metadata
-        metadata, pattern0 = build_metadata(texts, doc_map, cart_name=cart_name)
+        # Build per-pattern metadata (h-row style)
+        per_pattern_meta = []
+        for i, cm in enumerate(chunk_meta):
+            per_pattern_meta.append({
+                "v": 1,
+                "owner": cm["owner"],
+                "description": cm["description"],
+                "tags": cm["tags"],
+                "source": cm["source"],
+                "chunk": doc_map[i][1],
+                "chunks": doc_map[i][2],
+                "created_at": time.time(),
+                "tombstone": False,
+                "content_type": "document",
+            })
+
+        # Build Pattern 0 — cart manifest
+        unique_sources = {}
+        for cm in chunk_meta:
+            src = cm["source"]
+            if src not in unique_sources:
+                unique_sources[src] = {
+                    "name": src,
+                    "owner": cm["owner"],
+                    "description": cm["description"],
+                    "tags": cm["tags"],
+                    "chunks": source_counts.get(src, 0),
+                }
+
+        pattern0_data = {
+            "cart_name": cart_name,
+            "creator": "Cart Builder GUI",
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "file_count": len(unique_sources),
+            "total_chunks": n,
+            "embedding_model": "nomic-ai/nomic-embed-text-v1.5",
+            "embedding_dim": embeddings.shape[1] if len(embeddings) > 0 else 768,
+            "files": list(unique_sources.values()),
+        }
+
         _update({"progress": 0.85})
 
-        # Save cartridge
+        # Save cartridge as NPZ with full metadata
         os.makedirs(output_dir, exist_ok=True)
-        cart_path, size_mb, fingerprint = save_cartridge(
-            output_dir, cart_name, embeddings, texts,
-            metadata=metadata, pattern0=pattern0,
+        cart_path = os.path.join(output_dir, f"{cart_name}.cart.npz")
+
+        np.savez_compressed(
+            cart_path,
+            embeddings=embeddings.astype(np.float32),
+            passages=np.array(texts, dtype=object),
+            sign_bits=packed_signs,
+            pattern0=json.dumps(pattern0_data),
+            per_pattern_meta=json.dumps(per_pattern_meta),
         )
 
-        # Also save sign-zero index alongside
-        sign_path = os.path.join(output_dir, f"{cart_name}_signzero.npz")
-        np.savez_compressed(sign_path, signs=packed_signs)
+        # Manifest
+        with open(cart_path, "rb") as f:
+            cart_hash = hashlib.sha256(f.read()).hexdigest()
+        manifest = {
+            "version": 1,
+            "count": n,
+            "fingerprint": cart_hash[:16],
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        manifest_path = os.path.join(output_dir, f"{cart_name}.cart_manifest.json")
+        with open(manifest_path, "w") as f:
+            json.dump(manifest, f, indent=2)
+
+        # Also save metadata sidecar for the cart builder to reload
+        meta_sidecar = {src: {
+            "owner": info["owner"],
+            "description": info["description"],
+            "tags": info["tags"],
+        } for src, info in unique_sources.items() if info["owner"] or info["description"] or info["tags"]}
+        if meta_sidecar:
+            meta_path = os.path.join(output_dir, f"{cart_name}.meta.json")
+            with open(meta_path, "w") as f:
+                json.dump(meta_sidecar, f, indent=2)
+
+        size_mb = os.path.getsize(cart_path) / (1024 * 1024)
 
         elapsed = (time.time() - t0) * 1000
         _update({
@@ -111,17 +199,31 @@ def _build_cart(chunks: list[dict], cart_name: str, output_dir: str):
         })
 
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         _update({"status": "error", "error": str(e)})
 
 
 def search_cart(cart_path: str, query: str, top_k: int = 5) -> list[dict]:
-    """Search a built cart with cosine similarity."""
+    """Search a built cart with cosine similarity. Handles NPZ and PKL formats."""
     model = get_embedder()
     q_emb = model.encode([f"search_query: {query}"], convert_to_numpy=True).astype(np.float32)
 
-    data = np.load(cart_path, allow_pickle=True)
-    embeddings = data["embeddings"]
-    passages = data["passages"]
+    if cart_path.endswith(".pkl"):
+        import pickle
+        with open(cart_path, "rb") as f:
+            pkl = pickle.load(f)
+        embeddings = pkl.get("embeddings", np.array([]))
+        passages = np.array(pkl.get("passages", pkl.get("texts", [])), dtype=object)
+        if isinstance(embeddings, list):
+            embeddings = np.array(embeddings, dtype=np.float32)
+    else:
+        data = np.load(cart_path, allow_pickle=True)
+        embeddings = data["embeddings"]
+        passages = data["passages"]
+
+    if embeddings.size == 0 or len(embeddings.shape) < 2 or embeddings.shape[1] == 0:
+        return [{"rank": 1, "score": 0, "text": "This cart has no embeddings — search unavailable.", "source": ""}]
 
     # Cosine similarity
     norms = np.linalg.norm(embeddings, axis=1, keepdims=True)

@@ -13,15 +13,21 @@
     </header>
 
     <div class="container">
-        <!-- Drop Zone -->
-        <div class="drop-zone" id="drop-zone">
-            <h2>Drop files here or click to browse</h2>
-            <p>PDF, DOCX, XLSX, TXT, MD, RTF</p>
-            <input type="file" id="file-input" multiple accept=".pdf,.docx,.doc,.xlsx,.xls,.md,.txt,.rtf" hidden>
+        <!-- Cart Status + Breadcrumbs (always visible at top) -->
+        <div class="cart-status-bar" id="cart-status-bar">
+            <div class="cart-status" id="cart-status">No cart loaded &mdash; drop files below to start building</div>
+            <div class="my-carts-breadcrumb" id="my-carts-breadcrumb">
+                <span class="breadcrumb-root breadcrumb-active">My Carts</span>
+            </div>
         </div>
 
-        <!-- File Cards -->
-        <div class="file-grid" id="file-grid"></div>
+        <!-- Cart Banner (shown when editing existing cart) -->
+        <div class="cart-banner" id="cart-banner"></div>
+
+        <!-- My Carts Browser -->
+        <div class="my-carts-panel" id="my-carts-panel">
+            <div class="carts-list" id="carts-list"><span class="no-carts">No carts built yet.</span></div>
+        </div>
 
         <!-- Pattern 0 Panel -->
         <div class="pattern0-panel">
@@ -29,9 +35,12 @@
             <pre class="manifest" id="pattern0-manifest">No files uploaded yet.</pre>
         </div>
 
-        <!-- Build Section -->
+        <!-- File Cards -->
+        <div class="file-grid" id="file-grid"></div>
+
+        <!-- Build Section (below files) -->
         <div class="build-section">
-            <input type="text" class="cart-name-input" id="cart-name" placeholder="Cart name (e.g. hackathon-demo)" value="hackathon-demo">
+            <input type="text" class="cart-name-input" id="cart-name" placeholder="Choose a filename for your cart..." value="">
             <button class="btn btn-primary" id="build-btn">Build Cart</button>
         </div>
 
@@ -39,6 +48,13 @@
             <div class="fill" id="progress-fill"></div>
         </div>
         <div class="progress-text" id="progress-text"></div>
+
+        <!-- Drop Zone (below build, for adding more files) -->
+        <div class="drop-zone" id="drop-zone">
+            <h2>Drop files here or click to browse</h2>
+            <p>PDF, DOCX, XLSX, TXT, MD, RTF</p>
+            <input type="file" id="file-input" multiple accept=".pdf,.docx,.doc,.xlsx,.xls,.md,.txt,.rtf" hidden>
+        </div>
 
         <!-- Search Panel -->
         <div class="search-panel" id="search-panel">
@@ -48,25 +64,6 @@
                 <button class="btn btn-primary" id="search-btn">Search</button>
             </div>
             <div class="search-results" id="search-results"></div>
-        </div>
-
-        <!-- My Carts -->
-        <div class="my-carts-panel" id="my-carts-panel">
-            <div class="my-carts-breadcrumb" id="my-carts-breadcrumb">
-                <span class="breadcrumb-root breadcrumb-active">My Carts</span>
-            </div>
-            <div class="carts-list" id="carts-list"><span class="no-carts">No carts built yet.</span></div>
-            <div class="folder-add-section" id="folder-add-section">
-                <div class="folder-add-row">
-                    <input type="text" class="folder-input" id="folder-input" placeholder="Add a cart folder path...">
-                    <button class="btn-small" onclick="openBrowse()">Browse</button>
-                    <button class="btn-small" onclick="addFolder()">Add</button>
-                </div>
-                <div class="folder-browser" id="folder-browser">
-                    <div class="browser-path" id="browser-path"></div>
-                    <div class="browser-list" id="browser-list"></div>
-                </div>
-            </div>
         </div>
 
         <!-- Deploy Section -->

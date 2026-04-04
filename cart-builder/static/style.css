@@ -140,23 +140,7 @@ header .tagline {
     overflow: hidden;
 }
 
-.file-card .delete-btn {
-    position: absolute;
-    top: 8px;
-    right: 8px;
-    background: none;
-    border: none;
-    color: var(--text-dim);
-    cursor: pointer;
-    font-size: 16px;
-    padding: 4px;
-    border-radius: 4px;
-}
-
-.file-card .delete-btn:hover {
-    color: var(--red);
-    background: rgba(248, 81, 73, 0.1);
-}
+/* delete-btn styles moved to Cart Status Bar section below */
 
 .file-card.from-cart {
     border-color: rgba(88, 166, 255, 0.3);
@@ -742,6 +726,81 @@ header .tagline {
 .modal .btn-cancel {
     background: var(--border);
     color: var(--text);
+}
+
+/* Cart Status Bar */
+.cart-status-bar {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 16px;
+    margin-bottom: 16px;
+}
+
+.cart-status {
+    font-size: 14px;
+    color: var(--text-dim);
+    margin-bottom: 8px;
+}
+
+.cart-status.loaded {
+    color: var(--accent);
+}
+
+.cart-status.building {
+    color: var(--orange);
+    animation: pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.6; }
+}
+
+.banner-warning {
+    color: var(--orange);
+    font-weight: 600;
+    margin-left: 4px;
+}
+
+/* Delete button halo */
+.file-card .delete-btn {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    background: rgba(248, 81, 73, 0.15);
+    border: 1px solid rgba(248, 81, 73, 0.4);
+    color: var(--red);
+    cursor: pointer;
+    font-size: 16px;
+    padding: 2px 7px;
+    border-radius: 50%;
+    line-height: 1;
+    transition: background 0.2s, border-color 0.2s;
+}
+
+.file-card .delete-btn:hover {
+    background: rgba(248, 81, 73, 0.3);
+    border-color: var(--red);
+    color: #fff;
+}
+
+/* Metadata indicator */
+.meta-indicator {
+    color: var(--green);
+    font-size: 11px;
+    margin-left: 4px;
+}
+
+/* Input error flash */
+.cart-name-input.error {
+    border-color: var(--red) !important;
+    animation: errorFlash 0.5s ease;
+}
+
+@keyframes errorFlash {
+    0%, 100% { border-color: var(--red); }
+    50% { border-color: var(--orange); }
 }
 
 /* Status bar */

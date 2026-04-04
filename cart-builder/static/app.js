@@ -2,6 +2,8 @@
 
 const API = '';
 let currentEditId = null;
+let loadedCartName = null;
+let fileMetadata = {};  // file_id -> {owner, description, tags} — local cache
 
 // --- DOM refs ---
 const dropZone = document.getElementById('drop-zone');
@@ -27,6 +29,7 @@ const modalDesc = document.getElementById('modal-desc');
 const modalTags = document.getElementById('modal-tags');
 const statusFiles = document.getElementById('status-files');
 const statusChunks = document.getElementById('status-chunks');
+const cartStatus = document.getElementById('cart-status');
 
 // --- File type icons ---
 const ICONS = {
@@ -43,6 +46,27 @@ function formatSize(bytes) {
     if (bytes < 1024) return bytes + ' B';
     if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
     return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+function esc(s) {
+    return s.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+// --- Cart status ---
+function updateCartStatus() {
+    if (loadedCartName) {
+        cartStatus.innerHTML = `Editing: <strong>${loadedCartName}</strong>`;
+        cartStatus.classList.add('loaded');
+    } else {
+        const cardCount = document.querySelectorAll('.file-card:not(.removed)').length;
+        if (cardCount > 0) {
+            cartStatus.innerHTML = `New cart &mdash; ${cardCount} file(s) ready`;
+            cartStatus.classList.remove('loaded');
+        } else {
+            cartStatus.innerHTML = 'No cart loaded &mdash; browse carts below or drop files to start building';
+            cartStatus.classList.remove('loaded');
+        }
+    }
 }
 
 // --- Drop zone ---
@@ -94,19 +118,30 @@ function addFileCard(file, fromCart) {
     card.dataset.id = file.id;
     const badge = fromCart ? '<span class="cart-badge">in cart</span>' : '<span class="cart-badge new-badge">new</span>';
     const safeName = file.name.replace(/'/g, "\\'").replace(/\\/g, '\\\\');
+
+    // Show metadata indicators if set
+    const meta = fileMetadata[file.id] || {};
+    const hasOwner = meta.owner || file.owner;
+    const hasDesc = meta.description || file.description;
+    const hasTags = (meta.tags && meta.tags.length) || (file.tags && file.tags.length);
+    const metaIndicator = (hasOwner || hasDesc || hasTags)
+        ? '<span class="meta-indicator" title="Has metadata">\u2713</span>'
+        : '';
+
     card.innerHTML = `
         <button class="delete-btn" onclick="removeFile('${file.id}')" title="Remove">\u00D7</button>
         <div class="file-icon">${getIcon(file.type)}</div>
-        <div class="file-name">${file.name} ${badge}</div>
+        <div class="file-name">${file.name} ${badge} ${metaIndicator}</div>
         <div class="file-meta">${file.type.toUpperCase()} \u2022 ${formatSize(file.size)} \u2022 ${file.chunks} chunks</div>
         <div class="file-preview">${file.preview}</div>
         <div class="file-card-actions">
             <button class="edit-btn" onclick="openMetadata('${file.id}', '${safeName}')">Metadata</button>
-            <button class="edit-btn" onclick="replaceFile('${file.id}')">Replace</button>
+            <button class="edit-btn" onclick="replaceFile('${file.id}')" title="Replace this file with a new version">Replace</button>
         </div>
     `;
     fileGrid.appendChild(card);
     updateStatus();
+    updateCartStatus();
 }
 
 // Hidden file input for replace
@@ -132,7 +167,11 @@ replaceInput.addEventListener('change', async () => {
         const resp = await fetch(API + '/replace', { method: 'POST', body: form });
         const data = await resp.json();
         if (data.file) {
-            // Remove old card, add new one
+            // Carry over metadata from old file
+            if (fileMetadata[replacingFileId]) {
+                fileMetadata[data.file.id] = { ...fileMetadata[replacingFileId] };
+                delete fileMetadata[replacingFileId];
+            }
             const oldCard = document.querySelector(`.file-card[data-id="${replacingFileId}"]`);
             if (oldCard) oldCard.remove();
             addFileCard(data.file, false);
@@ -160,6 +199,7 @@ function removeFile(fileId) {
     }
     refreshPattern0();
     updateStatus();
+    updateCartStatus();
 }
 
 
@@ -167,9 +207,13 @@ function removeFile(fileId) {
 function openMetadata(fileId, fileName) {
     currentEditId = fileId;
     modalFileName.textContent = fileName;
-    modalOwner.value = '';
-    modalDesc.value = '';
-    modalTags.value = '';
+
+    // Load existing metadata if we have it
+    const meta = fileMetadata[fileId] || {};
+    modalOwner.value = meta.owner || '';
+    modalDesc.value = meta.description || '';
+    modalTags.value = (meta.tags || []).join(', ');
+
     modalOverlay.classList.add('active');
 }
 
@@ -180,16 +224,35 @@ function closeModal() {
 
 async function saveMetadata() {
     if (!currentEditId) return;
+
+    const meta = {
+        owner: modalOwner.value,
+        description: modalDesc.value,
+        tags: modalTags.value.split(',').map(t => t.trim()).filter(Boolean),
+    };
+
+    // Save to local cache
+    fileMetadata[currentEditId] = meta;
+
+    // Save to server
     await fetch(API + '/metadata', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
             file_id: currentEditId,
-            owner: modalOwner.value,
-            description: modalDesc.value,
-            tags: modalTags.value.split(',').map(t => t.trim()).filter(Boolean),
+            ...meta,
         }),
     });
+
+    // Update the card to show metadata indicator
+    const card = document.querySelector(`.file-card[data-id="${currentEditId}"]`);
+    if (card) {
+        const nameEl = card.querySelector('.file-name');
+        if (nameEl && !nameEl.querySelector('.meta-indicator')) {
+            nameEl.insertAdjacentHTML('beforeend', ' <span class="meta-indicator" title="Has metadata">\u2713</span>');
+        }
+    }
+
     closeModal();
     refreshPattern0();
 }
@@ -200,7 +263,7 @@ modalOverlay.addEventListener('click', (e) => {
 
 // --- Pattern 0 ---
 async function refreshPattern0() {
-    const name = cartNameInput.value || 'hackathon-cart';
+    const name = cartNameInput.value || 'my-cart';
     const resp = await fetch(API + '/pattern0?name=' + encodeURIComponent(name));
     const data = await resp.json();
     let manifest = `Cart: ${data.cart_name}\n`;
@@ -217,13 +280,26 @@ async function refreshPattern0() {
 
 // --- Build ---
 buildBtn.addEventListener('click', async () => {
-    const name = cartNameInput.value || 'hackathon-cart';
+    const name = cartNameInput.value.trim();
+    if (!name) {
+        cartNameInput.classList.add('error');
+        cartNameInput.focus();
+        setTimeout(() => cartNameInput.classList.remove('error'), 2000);
+        return;
+    }
+
     buildBtn.disabled = true;
     buildBtn.textContent = 'Building...';
     progressBar.classList.add('active');
     progressText.classList.add('active');
+    progressFill.style.width = '0%';
+    progressText.textContent = 'Starting build... loading embedding model (this may take a moment)';
     searchPanel.classList.remove('active');
     deploySection.classList.remove('active');
+
+    // Show building indicator in cart status
+    cartStatus.innerHTML = '\u{1F6E0} Building cart: <strong>' + name + '</strong>...';
+    cartStatus.classList.add('building');
 
     await fetch(API + '/build', {
         method: 'POST',
@@ -244,20 +320,35 @@ async function pollBuild() {
     if (state.status === 'building') {
         setTimeout(pollBuild, 500);
     } else if (state.status === 'done') {
-        buildBtn.textContent = 'Cart Built!';
+        buildBtn.textContent = '\u2705 Cart Built!';
+        progressFill.style.width = '100%';
         progressText.textContent += ` \u2022 ${state.cart_size_mb} MB`;
+        loadedCartName = cartNameInput.value;
+        cartStatus.classList.remove('building');
+        updateCartStatus();
         refreshCarts();
         searchPanel.classList.add('active');
         deploySection.classList.add('active');
         setTimeout(() => {
             buildBtn.disabled = false;
-            buildBtn.textContent = 'Rebuild Cart';
-        }, 3000);
+            buildBtn.textContent = loadedCartName ? 'Update Cart' : 'Build Cart';
+            progressBar.classList.remove('active');
+        }, 5000);
     } else if (state.status === 'error') {
-        buildBtn.textContent = 'Build Failed';
+        buildBtn.textContent = '\u274C Build Failed';
         progressText.textContent = 'Error: ' + state.error;
+        cartStatus.innerHTML = '\u274C Build failed: ' + (state.error || 'unknown error');
+        cartStatus.classList.remove('building');
         buildBtn.disabled = false;
-        setTimeout(() => { buildBtn.textContent = 'Build Cart'; }, 3000);
+        setTimeout(() => { buildBtn.textContent = loadedCartName ? 'Update Cart' : 'Build Cart'; }, 5000);
+    } else if (state.status === 'idle') {
+        // Server may have restarted mid-build
+        buildBtn.textContent = '\u26A0 Build interrupted';
+        progressText.textContent = 'Server restarted. Try building again.';
+        cartStatus.innerHTML = '\u26A0 Build was interrupted — try again';
+        cartStatus.classList.remove('building');
+        buildBtn.disabled = false;
+        setTimeout(() => { buildBtn.textContent = loadedCartName ? 'Update Cart' : 'Build Cart'; }, 5000);
     }
 }
 
@@ -336,10 +427,9 @@ deployBtn.addEventListener('click', async () => {
 
 // --- Status bar ---
 function updateStatus() {
-    const cards = document.querySelectorAll('.file-card');
+    const cards = document.querySelectorAll('.file-card:not(.removed)');
     statusFiles.textContent = cards.length + ' files';
-    // We'll update chunks from pattern0 refresh
-    fetch(API + '/pattern0?name=' + encodeURIComponent(cartNameInput.value || 'hackathon-cart'))
+    fetch(API + '/pattern0?name=' + encodeURIComponent(cartNameInput.value || 'my-cart'))
         .then(r => r.json())
         .then(d => { statusChunks.textContent = d.total_chunks + ' chunks'; });
 }
@@ -361,13 +451,8 @@ function escapeHtml(text) {
 // --- My Carts ---
 const cartsList = document.getElementById('carts-list');
 const breadcrumbEl = document.getElementById('my-carts-breadcrumb');
-const folderInput = document.getElementById('folder-input');
-let currentPath = '';  // empty = show saved folders overview
+let currentPath = '';
 let allFolders = [];
-
-function esc(s) {
-    return s.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-}
 
 async function refreshCarts() {
     const url = currentPath
@@ -387,10 +472,7 @@ function renderBreadcrumb(fullPath) {
         return;
     }
 
-    // Split path into clickable segments
-    // e.g. C:\hackathon-2026-03-29\cart-builder\built_carts
     let parts = [];
-    // Handle drive letter on Windows
     let remaining = fullPath;
     const driveMatch = remaining.match(/^([A-Z]:\\)/i);
     if (driveMatch) {
@@ -421,9 +503,6 @@ function renderCartsList(carts, subdirs, docs) {
                 <div class="cart-info">
                     <span class="folder-icon">\u{2B50}</span>
                     <span class="subdir-name">${f}</span>
-                </div>
-                <div class="cart-actions">
-                    <button class="btn-small" onclick="event.stopPropagation(); removeSavedFolder('${esc(f)}')">\u00D7</button>
                 </div>
             </div>
         `).join('');
@@ -466,7 +545,7 @@ function renderCartsList(carts, subdirs, docs) {
                     <span class="cart-meta">${d.type.toUpperCase()} \u2022 ${formatSize(d.size)}</span>
                 </div>
                 <div class="cart-actions">
-                    <button class="btn-small btn-add-doc" onclick="ingestDoc('${esc(d.path)}')">+ Add to cart</button>
+                    <button class="btn-small btn-add-doc" onclick="ingestDoc('${esc(d.path)}')">+ Add</button>
                 </div>
             </div>
         `).join('');
@@ -492,141 +571,119 @@ async function ingestDoc(path) {
     }
     addFileCard(data.file, false);
     refreshPattern0();
-    // Scroll up to show the new card
     fileGrid.scrollIntoView({ behavior: 'smooth' });
 }
 
 function navigateTo(path) {
     currentPath = path;
+
+    // Clear workspace state when changing directories
+    fileGrid.innerHTML = '';
+    fileMetadata = {};
+    searchResults.innerHTML = '';
+    searchPanel.classList.remove('active');
+    deploySection.classList.remove('active');
+    progressBar.classList.remove('active');
+    progressText.classList.remove('active');
+    pattern0.textContent = 'No files uploaded yet.';
+    const banner = document.getElementById('cart-banner');
+    if (banner) banner.classList.remove('active');
+    loadedCartName = null;
+    cartNameInput.value = '';
+    buildBtn.textContent = 'Build Cart';
+    buildBtn.disabled = false;
+
+    // Clear server-side state
+    fetch(API + '/clear_workspace', { method: 'POST' });
+
+    updateCartStatus();
     refreshCarts();
 }
-
-async function addFolder() {
-    const folder = folderInput.value.trim();
-    if (!folder) return;
-    const resp = await fetch(API + '/cart_folders', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ folder }),
-    });
-    const data = await resp.json();
-    if (data.error) {
-        alert(data.error);
-        return;
-    }
-    folderInput.value = '';
-    currentPath = folder;
-    refreshCarts();
-}
-
-async function removeSavedFolder(folder) {
-    await fetch(API + '/cart_folders', {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ folder }),
-    });
-    refreshCarts();
-}
-
-// Folder browser for adding new saved folders
-const folderBrowser = document.getElementById('folder-browser');
-const browserPath = document.getElementById('browser-path');
-const browserList = document.getElementById('browser-list');
-
-async function openBrowse() {
-    folderBrowser.classList.toggle('active');
-    if (folderBrowser.classList.contains('active')) {
-        browseFolderTo('');
-    }
-}
-
-async function browseFolderTo(path) {
-    const resp = await fetch(API + '/browse?path=' + encodeURIComponent(path));
-    const data = await resp.json();
-    if (data.error) return;
-
-    if (data.is_root) {
-        browserPath.innerHTML = '<span>Select a drive:</span>';
-        browserList.innerHTML = data.dirs.map(d =>
-            `<div class="browser-item" onclick="browseFolderTo('${esc(d)}')">\u{1F4C1} ${d}</div>`
-        ).join('');
-    } else {
-        browserPath.innerHTML = `<span>${data.path}</span><span class="browser-select" onclick="selectBrowsedFolder('${esc(data.path)}')">Save this folder</span>`;
-        let items = '';
-        if (data.parent !== null) {
-            items += `<div class="browser-item parent-dir" onclick="browseFolderTo('${esc(data.parent)}')">\u2190 ..</div>`;
-        }
-        items += data.dirs.map(d => {
-            const full = data.path + '\\' + d;
-            return `<div class="browser-item" onclick="browseFolderTo('${esc(full)}')">\u{1F4C1} ${d}</div>`;
-        }).join('');
-        browserList.innerHTML = items || '<div class="browser-item" style="color:var(--text-dim)">(empty)</div>';
-    }
-}
-
-function selectBrowsedFolder(folder) {
-    folderInput.value = folder;
-    folderBrowser.classList.remove('active');
-    addFolder();
-}
-
-let loadedCartName = null;
 
 async function loadCartForSearch(cartPath) {
+    // Show loading state
+    cartStatus.innerHTML = 'Loading cart...';
+
     const resp = await fetch(API + '/load_cart', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ cart_path: cartPath }),
     });
     const data = await resp.json();
-    if (!data.ok) return;
+    if (!data.ok) {
+        cartStatus.innerHTML = 'Failed to load cart: ' + (data.error || 'unknown error');
+        return;
+    }
 
-    // Clear existing file cards and repopulate from cart
+    // Clear existing state and repopulate from cart
     fileGrid.innerHTML = '';
+    fileMetadata = {};
+    searchResults.innerHTML = '';
+    progressBar.classList.remove('active');
+    progressText.classList.remove('active');
     loadedCartName = data.cart_name;
     cartNameInput.value = data.cart_name;
 
-    // Show a banner indicating we're editing an existing cart
-    showCartBanner(data.cart_name, data.total_passages);
+    // Show banner with truncation warning if applicable
+    let bannerExtra = '';
+    if (data.truncated) {
+        bannerExtra = ` (showing ${data.showing} of ${data.total_sources} sources)`;
+    }
+    showCartBanner(data.cart_name, data.total_passages, bannerExtra);
 
-    // Add file cards for each source in the cart
+    // Add file cards (already capped server-side)
     data.files.forEach(f => {
+        // Populate client-side metadata cache from server data
+        if (f.owner || f.description || (f.tags && f.tags.length)) {
+            fileMetadata[f.id] = {
+                owner: f.owner || '',
+                description: f.description || '',
+                tags: f.tags || [],
+            };
+        }
         addFileCard(f, true);
     });
 
-    // Update build button to reflect editing mode
+    // Switch to update mode
     buildBtn.textContent = 'Update Cart';
     buildBtn.disabled = false;
 
     refreshPattern0();
+    updateCartStatus();
     searchPanel.classList.add('active');
     searchInput.focus();
 }
 
-function showCartBanner(name, passages) {
-    let banner = document.getElementById('cart-banner');
-    if (!banner) {
-        banner = document.createElement('div');
-        banner.id = 'cart-banner';
-        dropZone.parentNode.insertBefore(banner, dropZone);
-    }
+function showCartBanner(name, passages, extra) {
+    const banner = document.getElementById('cart-banner');
     banner.className = 'cart-banner active';
-    banner.innerHTML = `Editing cart: <strong>${name}</strong> (${passages} passages) &mdash; <span class="banner-hint">Drop more files to add, or click \u00D7 on a file to remove it</span> <button class="btn-small banner-close" onclick="closeCart()">Close cart</button>`;
+    const extraHtml = extra ? `<span class="banner-warning">${extra}</span>` : '';
+    banner.innerHTML = `Editing: <strong>${name}</strong> (${passages} passages)${extraHtml} &mdash; <span class="banner-hint">Drop more files to add, or click \u00D7 to remove</span> <button class="btn-small banner-close" onclick="closeCart()">Close</button>`;
 }
 
 function closeCart() {
     loadedCartName = null;
+    fileMetadata = {};
     fileGrid.innerHTML = '';
     const banner = document.getElementById('cart-banner');
-    if (banner) banner.classList.remove('active');
-    cartNameInput.value = 'hackathon-demo';
+    banner.classList.remove('active');
+    cartNameInput.value = '';
     buildBtn.textContent = 'Build Cart';
     buildBtn.disabled = false;
     searchPanel.classList.remove('active');
-    refreshPattern0();
+    deploySection.classList.remove('active');
+    progressBar.classList.remove('active');
+    progressText.classList.remove('active');
+    progressText.textContent = '';
+    pattern0.textContent = 'No files uploaded yet.';
     updateStatus();
+    updateCartStatus();
+
+    // Clear server-side files_db
+    fetch(API + '/files').then(r => r.json()).then(() => {});
 }
 
 // Init
 cartNameInput.addEventListener('input', refreshPattern0);
 refreshCarts();
+updateCartStatus();
